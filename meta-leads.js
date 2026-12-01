@@ -153,8 +153,9 @@ function pruneAckedBib(map, now = Date.now()) {
   for (const id of Object.keys(map)) {
     if (!id || id === '__proto__' || id === 'constructor' || id === 'prototype') continue;
     const at = map[id];
-    if (typeof at === 'string') {
-      const ms = Date.parse(at);
+    const when = typeof at === 'string' ? at : (at && typeof at === 'object' ? at.at : null);
+    if (typeof when === 'string') {
+      const ms = Date.parse(when);
       if (!Number.isNaN(ms) && now - ms > maxAge) continue;
     }
     out[id] = at;
@@ -553,7 +554,8 @@ function isBibLead(lead) {
 function rememberAckedBib(leads) {
   const acked = pruneAckedBib(readAckedBibIds());
   const now = new Date().toISOString();
-  for (const lead of leads) acked[String(lead.leadgenId)] = now;
+  // The ack remembers what the CRM was given, so a later identical post is a duplicate and a changed one is an update.
+  for (const lead of leads) acked[String(lead.leadgenId)] = { at: now, hash: bibContentHash(lead) };
   writeAckedBibIds(acked);
 }
 
@@ -564,6 +566,9 @@ const BIB_UTM_KEYS_MAX = 20;
 const BIB_TRANSCRIPT_MESSAGES_MAX = 200;
 const BIB_TRANSCRIPT_MESSAGE_MAX = 1000;
 const BIB_TRANSCRIPT_STRING_MAX = 20000;
+const BIB_LOGO_STATUSES = ['asked', 'will_email', 'sent', 'png_only'];
+const BIB_CHANNELS = ['instagram', 'messenger', 'web'];
+const BIB_MISSING_MAX = 12;
 
 function cleanText(value) {
   return String(value).replace(/[\u0000-\u001F\u007F]/g, '').trim();
@@ -629,6 +634,27 @@ function sanitiseUtm(value) {
   return Object.keys(out).length ? out : null;
 }
 
+// The short names of what a quote still lacks ("phone", "invoice address", "logo"). An empty list is meaningful
+// ("nothing missing"), so it is kept; anything that is not a list is dropped.
+function sanitiseMissing(value) {
+  if (!Array.isArray(value)) return null;
+  const out = [];
+  for (const item of value) {
+    const text = typeof item === 'string' ? clip(item, 40) : '';
+    if (text) out.push(text);
+    if (out.length >= BIB_MISSING_MAX) break;
+  }
+  return out;
+}
+
+// instagram | messenger | web, from `channel` or `platform`. Anything else is not stored.
+function normaliseChannel(value) {
+  const raw = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (!raw) return null;
+  const alias = { ig: 'instagram', insta: 'instagram', fb: 'messenger', facebook: 'messenger', website: 'web', widget: 'web' }[raw] || raw;
+  return BIB_CHANNELS.includes(alias) ? alias : null;
+}
+
 // The chat itself: a list of { from, text } (also accepts role/sender and message/content), or one plain string.
 // Returns null when there is nothing usable. Keeps the newest messages if there are too many.
 function sanitiseTranscript(value) {
@@ -672,6 +698,14 @@ function sanitiseExtra(extra) {
   // Only present when the website sent the chat, so existing leads keep the same shape.
   const transcript = sanitiseTranscript(source.transcript);
   if (transcript) out.transcript = transcript;
+  // The quote fact-find (Instagram / Messenger / website chat): only present when B.I.B sent it.
+  if (typeof source.quoteRequested === 'boolean') out.quoteRequested = source.quoteRequested;
+  if (typeof source.quoteComplete === 'boolean') out.quoteComplete = source.quoteComplete;
+  const missing = sanitiseMissing(source.missing);
+  if (missing) out.missing = missing;
+  const logoStatus = BIB_LOGO_STATUSES.includes(String(source.logoStatus || '').toLowerCase()) ? String(source.logoStatus).toLowerCase() : null;
+  if (logoStatus) out.logoStatus = logoStatus;
+  if (typeof source.logoRequested === 'boolean') out.logoRequested = source.logoRequested;
   return out;
 }
 
@@ -683,7 +717,7 @@ function invalidBib(message) {
 
 function bibRecord(input, leadgenId, email) {
   const now = new Date().toISOString();
-  return {
+  const record = {
     leadgenId,
     source: 'bib',
     fieldsFetched: true,
@@ -699,18 +733,85 @@ function bibRecord(input, leadgenId, email) {
     summary: shortField(input && input.summary, BIB_SUMMARY_MAX),
     extra: sanitiseExtra(input && input.extra),
   };
+  // Only stored when sent, so a plain website chat is stored exactly as before.
+  const channel = normaliseChannel(input && (input.channel || input.platform));
+  if (channel) record.channel = channel;
+  const invoiceAddress = shortField(input && input.invoiceAddress, 400);
+  if (invoiceAddress) record.invoiceAddress = invoiceAddress;
+  return record;
 }
 
+// What makes two B.I.B payloads "the same lead, nothing new": everything but the timestamps we add.
+function stableJson(value) {
+  if (Array.isArray(value)) return '[' + value.map(stableJson).join(',') + ']';
+  if (value && typeof value === 'object') {
+    return '{' + Object.keys(value).sort().map((k) => JSON.stringify(k) + ':' + stableJson(value[k])).join(',') + '}';
+  }
+  return JSON.stringify(value === undefined ? null : value);
+}
+function bibContentHash(record) {
+  const { receivedAt, createdTime, updatedAt, isUpdate, detailsStatus, ...rest } = record || {};
+  // Key order does not matter, and neither does a null that was never sent.
+  return crypto.createHash('sha256').update(stableJson(rest)).digest('hex');
+}
+
+// Merge a newer B.I.B payload into the same lead. A value that was sent replaces the old one (an empty missing list means
+// "nothing missing" and is kept); a value that was not sent leaves the old one alone; the chat is replaced by the latest.
+function mergeBibRecord(existing, record) {
+  const out = { ...existing };
+  for (const key of ['phone', 'company', 'need', 'quantity', 'summary', 'channel', 'invoiceAddress']) {
+    if (record[key]) out[key] = record[key];
+  }
+  // A name may be filled out ("Darren" -> "Darren Clarke") but never swapped for someone else's, and the email a lead
+  // arrived with is never replaced by a later post (a different email on a known id is not an update).
+  const prevFirst = String(existing.name || '').trim().split(/\s+/)[0].toLowerCase();
+  if (record.name && (!existing.name || (prevFirst && record.name.toLowerCase().startsWith(prevFirst)))) out.name = record.name;
+  const extra = { ...(existing.extra || {}) };
+  for (const [key, value] of Object.entries(record.extra || {})) {
+    if (value === null || value === undefined || value === '') continue;
+    if (key === 'utm' && existing.extra && existing.extra.utm && !value) continue;
+    extra[key] = value;
+  }
+  out.extra = extra;
+  out.updatedAt = new Date().toISOString();
+  return out;
+}
+
+// A known id is no longer simply dropped: B.I.B sends the same lead again as the quote fact-find fills in. Identical
+// payload: a duplicate (as before). Newer payload for a lead still waiting: merged in place. Newer payload for a lead the
+// CRM has already taken: queued again flagged isUpdate, and the CRM merges it into the lead it has.
 function storeBibLead(record) {
   const current = readStoredMetaLeads();
   const leads = pruneLeads(current);
   const ackedRaw = readAckedBibIds();
   const acked = pruneAckedBib(ackedRaw);
   if (ackedMapChanged(ackedRaw, acked)) writeAckedBibIds(acked);
-  const known = leads.some((lead) => sameId(lead, record.leadgenId)) || Object.prototype.hasOwnProperty.call(acked, record.leadgenId);
-  if (known) {
-    if (leads.length !== current.length) writeStoredMetaLeads(leads);
-    return { duplicate: true };
+  const idx = leads.findIndex((lead) => sameId(lead, record.leadgenId));
+  if (idx !== -1) {
+    const merged = mergeBibRecord(leads[idx], record);
+    if (bibContentHash(merged) === bibContentHash(leads[idx])) {
+      if (leads.length !== current.length) writeStoredMetaLeads(leads);
+      return { duplicate: true };
+    }
+    leads[idx] = merged;
+    writeStoredMetaLeads(leads);
+    return { duplicate: false, updated: true };
+  }
+  if (Object.prototype.hasOwnProperty.call(acked, record.leadgenId)) {
+    const entry = acked[record.leadgenId];
+    const prevHash = entry && typeof entry === 'object' ? entry.hash : null;
+    // Only a payload that carries the quote fact-find (or says which channel it came from) can be news for a lead the
+    // CRM already has; a plain website chat sent again stays a duplicate, as it always was. An ack from before updates
+    // existed has no baseline, so there it is news whenever the quote fields are present.
+    const bearing = !!((record.extra && record.extra.quoteRequested) || record.invoiceAddress || record.channel);
+    const isNews = bearing && (prevHash ? prevHash !== bibContentHash(record) : true);
+    if (!isNews) {
+      if (leads.length !== current.length) writeStoredMetaLeads(leads);
+      return { duplicate: true };
+    }
+    leads.push({ ...record, isUpdate: true });
+    writeStoredMetaLeads(leads);
+    return { duplicate: false, updated: true };
   }
   leads.push(record);
   writeStoredMetaLeads(leads);

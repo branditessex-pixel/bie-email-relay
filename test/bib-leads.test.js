@@ -289,7 +289,10 @@ describe('B.I.B website leads', { concurrency: false }, () => {
     assert.equal(acked.json.removed, 1);
     assert.deepEqual(readFileLeads().map((item) => item.leadgenId), ['meta-keep']);
     const remembered = JSON.parse(fs.readFileSync(ackedFile(), 'utf8'));
-    assert.equal(typeof remembered['bib:chat-9'], 'string');
+    // The ack remembers when, and a hash of what the CRM was given, so a changed quote payload can come back as an update.
+    assert.equal(typeof remembered['bib:chat-9'], 'object');
+    assert.equal(typeof remembered['bib:chat-9'].at, 'string');
+    assert.match(remembered['bib:chat-9'].hash, /^[0-9a-f]{64}$/);
     assert.equal(Object.keys(remembered).length, 1);
 
     const retry = await postBib(lead({ id: 'chat-9', email: 'ada@example.com', name: 'Again' }));
@@ -527,5 +530,153 @@ describe('B.I.B website leads', { concurrency: false }, () => {
     } finally {
       delete process.env.META_LEADS_RETENTION_DAYS;
     }
+  });
+
+  // ── quote fact-find fields and updates ────────────────────────────────────────────────────────────
+  const quoteLead = (over = {}) => lead({
+    id: 'ig-darren', name: 'Darren', email: 'darren@ukelectrical.example', phone: '', company: '', need: '50 pom beanies', quantity: '50',
+    channel: 'instagram',
+    extra: { quoteRequested: true, quoteComplete: false, missing: ['full name', 'company', 'phone', 'invoice address', 'logo'], transcript: [{ from: 'Customer', text: 'lead time for 50 beanies?' }, { from: 'Chat', text: '15 working days. Email?' }] },
+    ...over,
+  });
+
+  test('channel, invoice address and the quote fields are stored when sent', async () => {
+    resetStore();
+    const res = await postBib(quoteLead({ invoiceAddress: 'Unit 4, Baddow Road, Chelmsford CM2 7QA', extra: { quoteRequested: true, quoteComplete: true, missing: [], logoStatus: 'asked', logoRequested: true, transcript: [{ from: 'Customer', text: 'hi' }] } }));
+    assert.equal(res.status, 201);
+    const stored = readFileLeads().find((item) => item.leadgenId === 'bib:ig-darren');
+    assert.equal(stored.channel, 'instagram');
+    assert.equal(stored.invoiceAddress, 'Unit 4, Baddow Road, Chelmsford CM2 7QA');
+    assert.equal(stored.extra.quoteRequested, true);
+    assert.equal(stored.extra.quoteComplete, true);
+    assert.deepEqual(stored.extra.missing, [], 'an empty list means nothing is missing and is kept');
+    assert.equal(stored.extra.logoStatus, 'asked');
+    assert.equal(stored.extra.logoRequested, true);
+    const listed = await pending();
+    const item = listed.json.find((x) => x.leadgenId === 'bib:ig-darren');
+    assert.equal(item.channel, 'instagram');
+    assert.equal(item.extra.quoteComplete, true);
+  });
+
+  test('a plain website chat is stored exactly as before: no channel, no quote fields', async () => {
+    resetStore();
+    await postBib(lead({ id: 'plain-1', email: 'ada@example.com' }));
+    const stored = readFileLeads().find((item) => item.leadgenId === 'bib:plain-1');
+    assert.equal('channel' in stored, false);
+    assert.equal('invoiceAddress' in stored, false);
+    for (const key of ['quoteRequested', 'quoteComplete', 'missing', 'logoStatus', 'logoRequested']) assert.equal(key in stored.extra, false, key);
+  });
+
+  test('channel may come as `platform`, with common spellings; anything else is not stored', async () => {
+    resetStore();
+    for (const [id, input, want] of [['c1', { platform: 'instagram' }, 'instagram'], ['c2', { channel: 'IG' }, 'instagram'], ['c3', { channel: 'Facebook' }, 'messenger'], ['c4', { channel: 'web' }, 'web'], ['c5', { channel: 'smoke-signal' }, undefined], ['c6', { channel: 42 }, undefined]]) {
+      await postBib(lead({ id, email: `${id}@example.com`, ...input }));
+      assert.equal(readFileLeads().find((item) => item.leadgenId === 'bib:' + id).channel, want, id);
+    }
+  });
+
+  test('the missing list is cleaned: strings only, short, capped, and a non-list is dropped', async () => {
+    resetStore();
+    await postBib(lead({ id: 'm1', email: 'm1@example.com', extra: { missing: ['phone', 7, '', 'x'.repeat(100), { a: 1 }, ...Array.from({ length: 20 }, (_, i) => 'f' + i)] } }));
+    const missing = readFileLeads().find((item) => item.leadgenId === 'bib:m1').extra.missing;
+    assert.equal(missing.length, 12);
+    assert.equal(missing[0], 'phone');
+    assert.equal(missing[1].length, 40);
+    await postBib(lead({ id: 'm2', email: 'm2@example.com', extra: { missing: 'phone' } }));
+    assert.equal('missing' in readFileLeads().find((item) => item.leadgenId === 'bib:m2').extra, false);
+  });
+
+  test('only the known logo statuses and real booleans are accepted', async () => {
+    resetStore();
+    await postBib(lead({ id: 'l1', email: 'l1@example.com', extra: { logoStatus: 'will_email', quoteRequested: 'yes', quoteComplete: 1, logoRequested: 'true' } }));
+    const extra = readFileLeads().find((item) => item.leadgenId === 'bib:l1').extra;
+    assert.equal(extra.logoStatus, 'will_email');
+    for (const key of ['quoteRequested', 'quoteComplete', 'logoRequested']) assert.equal(key in extra, false, key);
+    await postBib(lead({ id: 'l2', email: 'l2@example.com', extra: { logoStatus: 'banana' } }));
+    assert.equal('logoStatus' in readFileLeads().find((item) => item.leadgenId === 'bib:l2').extra, false);
+  });
+
+  test('a second post for a lead still waiting is merged: more fields, the latest chat, same email, same receivedAt', async () => {
+    resetStore();
+    const first = await postBib(quoteLead());
+    assert.equal(first.status, 201);
+    const before = readFileLeads().find((item) => item.leadgenId === 'bib:ig-darren');
+    const second = await postBib(quoteLead({
+      name: 'Darren Clarke', phone: '07700 900123', company: 'UK Chelmsford', invoiceAddress: 'Unit 4, Baddow Road, Chelmsford CM2 7QA',
+      extra: { quoteRequested: true, quoteComplete: true, missing: [], logoStatus: 'asked', transcript: [{ from: 'Customer', text: 'lead time for 50 beanies?' }, { from: 'Chat', text: '15 working days. Email?' }, { from: 'Customer', text: 'darren@ukelectrical.example' }, { from: 'Chat', text: 'Thanks, all passed to James.' }] },
+    }));
+    assert.equal(second.status, 200);
+    assert.deepEqual(second.json, { ok: true, updated: true });
+    const all = readFileLeads().filter((item) => item.leadgenId === 'bib:ig-darren');
+    assert.equal(all.length, 1, 'still one lead');
+    const now = all[0];
+    assert.equal(now.name, 'Darren Clarke');
+    assert.equal(now.phone, '07700 900123');
+    assert.equal(now.company, 'UK Chelmsford');
+    assert.equal(now.invoiceAddress, 'Unit 4, Baddow Road, Chelmsford CM2 7QA');
+    assert.equal(now.email, 'darren@ukelectrical.example');
+    assert.equal(now.channel, 'instagram');
+    assert.equal(now.receivedAt, before.receivedAt);
+    assert.equal(now.extra.quoteComplete, true);
+    assert.deepEqual(now.extra.missing, [], 'the empty list replaced the old missing list');
+    assert.equal(now.extra.transcript.length, 4, 'the chat is replaced by the latest full one');
+    assert.equal(now.extra.logoStatus, 'asked');
+  });
+
+  test('the same payload again is a duplicate, so a retry is safe', async () => {
+    resetStore();
+    await postBib(quoteLead());
+    const again = await postBib(quoteLead());
+    assert.equal(again.status, 200);
+    assert.deepEqual(again.json, { ok: true, duplicate: true });
+  });
+
+  test('a later post can fill out a name but never swap in a different person or a different email', async () => {
+    resetStore();
+    await postBib(quoteLead());
+    await postBib(quoteLead({ name: 'Somebody Else', email: 'other@example.com' }));
+    const stored = readFileLeads().find((item) => item.leadgenId === 'bib:ig-darren');
+    assert.equal(stored.name, 'Darren');
+    assert.equal(stored.email, 'darren@ukelectrical.example');
+  });
+
+  test('once the CRM has taken the lead, a fuller quote payload is queued again as an update; a repeat is a duplicate', async () => {
+    resetStore();
+    await postBib(quoteLead());
+    await ack(['bib:ig-darren']);
+    assert.equal(readFileLeads().length, 0);
+    const update = await postBib(quoteLead({ name: 'Darren Clarke', phone: '07700 900123', extra: { quoteRequested: true, quoteComplete: false, missing: ['company', 'invoice address', 'logo'], transcript: [{ from: 'Customer', text: 'a longer chat' }] } }));
+    assert.equal(update.status, 200);
+    assert.deepEqual(update.json, { ok: true, updated: true });
+    const queued = readFileLeads();
+    assert.equal(queued.length, 1);
+    assert.equal(queued[0].isUpdate, true, 'flagged so the CRM merges it into the lead it already has');
+    assert.equal(queued[0].phone, '07700 900123');
+    const listed = await pending();
+    assert.equal(listed.json.find((x) => x.leadgenId === 'bib:ig-darren').isUpdate, true);
+    await ack(['bib:ig-darren']);
+    const repeat = await postBib(quoteLead({ name: 'Darren Clarke', phone: '07700 900123', extra: { quoteRequested: true, quoteComplete: false, missing: ['company', 'invoice address', 'logo'], transcript: [{ from: 'Customer', text: 'a longer chat' }] } }));
+    assert.deepEqual(repeat.json, { ok: true, duplicate: true });
+    assert.equal(readFileLeads().length, 0);
+    const again = await postBib(quoteLead({ name: 'Darren Clarke', phone: '07700 900123', company: 'UK Chelmsford', extra: { quoteRequested: true, quoteComplete: false, missing: ['invoice address', 'logo'], transcript: [{ from: 'Customer', text: 'a longer chat' }, { from: 'Chat', text: 'and more' }] } }));
+    assert.deepEqual(again.json, { ok: true, updated: true });
+  });
+
+  test('a lead acked before updates existed (a plain timestamp) still accepts a quote update, but not a plain repost', async () => {
+    resetStore();
+    fs.writeFileSync(ackedFile(), JSON.stringify({ 'bib:old-quote': new Date().toISOString(), 'bib:old-plain': new Date().toISOString() }));
+    const quoteUpdate = await postBib(quoteLead({ id: 'old-quote' }));
+    assert.deepEqual(quoteUpdate.json, { ok: true, updated: true });
+    const plain = await postBib(lead({ id: 'old-plain', email: 'plain@example.com', name: 'Changed' }));
+    assert.deepEqual(plain.json, { ok: true, duplicate: true });
+  });
+
+  test('a plain website chat sent again after the CRM took it stays a duplicate, as it always was', async () => {
+    resetStore();
+    await postBib(lead({ id: 'web-1', email: 'web1@example.com' }));
+    await ack(['bib:web-1']);
+    const again = await postBib(lead({ id: 'web-1', email: 'web1@example.com', name: 'Changed Name', phone: '07000 000000' }));
+    assert.deepEqual(again.json, { ok: true, duplicate: true });
+    assert.equal(readFileLeads().length, 0);
   });
 });
