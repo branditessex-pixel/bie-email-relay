@@ -374,11 +374,14 @@ function registerGroundworkRoutes(app, config) {
   });
 
   // B.I.B website chat. Signed with BIB_LEAD_SECRET, not RELAY_API_KEY.
-  // A new lead is 201. An id already stored, or already acked, is 200.
+  // A new lead is 201. An id already stored or acked is 200: { duplicate: true } if nothing is new, { updated: true } if the
+  // payload carries more than we had.
   app.post('/bib/lead', requireBibKey, async (req, res) => {
     try {
       const result = await ingestBibLead(req.body);
       if (result.duplicate) return res.status(200).json({ ok: true, duplicate: true });
+      // The same lead sent again with more in it (the quote fact-find): merged, or queued as an update. Still 200.
+      if (result.updated) return res.status(200).json({ ok: true, updated: true });
       return res.status(201).json({ ok: true });
     } catch (e) {
       if (e && e.statusCode === 400) return res.status(400).json({ error: e.message });
